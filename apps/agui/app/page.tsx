@@ -7,6 +7,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { cirisClient } from '@/lib/ciris-sdk/client';
 import toast from 'react-hot-toast';
 import { ProtectedRoute } from '@/components/ProtectedRoute';
+import { conscienceStatus, visibleStages, availableDmas, idmaChip, idmaView, hasLegacyEpistemicScores } from '@/lib/reasoning-events';
+import { IdmaRulePanel, ConscienceChecksPanel, SecondPassPanel, TONE_CHIP } from '@/components/reasoning/ReasoningPanels';
 import { calculateWaterUsage, formatWaterUsage, formatCarbonEmissions, WATER_CALCULATION_EXPLANATION } from '@/lib/environmental-impact';
 
 export default function InteractPage() {
@@ -261,35 +263,11 @@ export default function InteractPage() {
     sendMessageMutation.mutate(msgToSend);
   };
 
-  const stageNames = ['thought_start', 'snapshot_and_context', 'dma_results', 'idma_result', 'tsaspdma_result', 'aspdma_result', 'conscience_result', 'action_result'];
-
-  // Get stage number based on position
-  const getStageNumber = (stageName: string): string => {
-    const index = stageNames.indexOf(stageName);
-    return index >= 0 ? `${index + 1}` : '?';
-  };
-
   // Get action text label
   const getActionLabel = (actionName: string): string => {
     let clean = actionName;
     if (clean?.includes('.')) clean = clean.split('.').pop() || clean;
     return clean.toUpperCase();
-  };
-
-  // Check if action is exempt from conscience
-  const isConscienceExempt = (actionName: string): boolean => {
-    const exemptActions = ['TASK_COMPLETE', 'DEFER', 'REJECT', 'OBSERVE', 'RECALL'];
-    let clean = actionName;
-    if (clean?.includes('.')) clean = clean.split('.').pop() || clean;
-    return exemptActions.includes(clean.toUpperCase());
-  };
-
-  // Get conscience status text
-  const getConscienceStatus = (consciencePassed: boolean, selectedAction: string): string => {
-    if (isConscienceExempt(selectedAction)) {
-      return 'EXEMPT';
-    }
-    return consciencePassed ? 'PASSED' : 'FAILED';
   };
 
   // Aggregate environmental impact from all thoughts in a task
@@ -335,13 +313,10 @@ export default function InteractPage() {
     renderExpandableData: (data: any, depth: number) => React.ReactNode;
     initialSelected?: 'csdma' | 'dsdma' | 'pdma';
   }> = ({ data, renderExpandableData, initialSelected = 'csdma' }) => {
-    const [selectedDMA, setSelectedDMA] = useState<'csdma' | 'dsdma' | 'pdma'>(initialSelected);
-
-    const dmaTypes = [
-      { key: 'csdma', label: 'Common Sense', icon: 'CS', field: 'csdma' },
-      { key: 'dsdma', label: 'Domain Specific', icon: 'DS', field: 'dsdma' },
-      { key: 'pdma', label: 'Ethical', icon: 'E', field: 'pdma' }
-    ];
+    // Agent 3.x sends only the ethical evaluator: show the tabs the event carries.
+    const dmaTypes = availableDmas(data).map(dma => ({ ...dma, field: dma.key }));
+    const [chosenDMA, setSelectedDMA] = useState<'csdma' | 'dsdma' | 'pdma'>(initialSelected);
+    const selectedDMA = dmaTypes.some(d => d.key === chosenDMA) ? chosenDMA : (dmaTypes[0]?.key ?? chosenDMA);
 
     const otherFields = Object.keys(data).filter(
       key => !['csdma', 'dsdma', 'pdma', 'dma_outputs'].includes(key)
@@ -501,7 +476,8 @@ export default function InteractPage() {
 
     // Special rendering for idma_result (V1.9.3: Identity DMA)
     if (stageName === 'idma_result') {
-      const isFragile = data.is_fragile ?? false;
+      const view = idmaView(data);
+      const isFragile = view.fragile === true;
       const fragilityReason = data.fragility_reason ?? null;
       const epistemicHumility = data.epistemic_humility ?? null;
       const diversityScore = data.diversity_score ?? null;
@@ -512,12 +488,15 @@ export default function InteractPage() {
       const diversityOk = diversityScore !== null && diversityScore > 0.5;
 
       const otherFields = Object.keys(data).filter(
-        key => !['is_fragile', 'fragility_reason', 'epistemic_humility', 'diversity_score', 'correlation_factors'].includes(key)
+        key => !['rule_outcome', 'rule_requirements', 'change_standing', 'missing', 'is_fragile', 'fragility_reason', 'epistemic_humility', 'diversity_score', 'correlation_factors'].includes(key)
       );
 
       return (
         <div className="space-y-3">
-          {/* Identity Status Header */}
+          <IdmaRulePanel data={data} />
+
+          {/* Identity status and metrics: agent 2.x only */}
+          {view.fragile !== null && (
           <div className={`flex items-center gap-3 border rounded-lg p-3 ${
             isFragile ? 'bg-orange-50 border-orange-200' : 'bg-purple-50 border-purple-200'
           }`}>
@@ -533,9 +512,10 @@ export default function InteractPage() {
               )}
             </div>
           </div>
+          )}
 
           {/* Identity Metrics */}
-          <div>
+          <div hidden={epistemicHumility === null && diversityScore === null}>
             <div className="text-purple-600 font-semibold mb-2">Identity Coherence Metrics:</div>
             <div className="grid grid-cols-2 gap-2">
               {/* Epistemic Humility */}
@@ -634,6 +614,21 @@ export default function InteractPage() {
               </div>
             </details>
           )}
+        </div>
+      );
+    }
+
+    // Agent 3.x: the second pass on a chosen action (tool, defer, memorize, task_complete, ...)
+    if (stageName === 'verb_second_pass_result') {
+      return (
+        <div className="space-y-3">
+          <SecondPassPanel data={data} />
+          <details>
+            <summary className="cursor-pointer text-gray-600 hover:bg-gray-100 px-2 py-1 rounded text-xs">
+              📋 View details
+            </summary>
+            {renderExpandableData(data, 1)}
+          </details>
         </div>
       );
     }
@@ -737,18 +732,15 @@ export default function InteractPage() {
 
     // Special rendering for conscience_result
     if (stageName === 'conscience_result') {
-      const consciencePassed = data.conscience_passed;
       const epistemicData = data.epistemic_data || {};
       const overrideReason = data.conscience_override_reason;
       const selectedAction = data.selected_action || '';
 
       // Determine status: PASSED, FAILED, or EXEMPT
-      const conscienceStatus = selectedAction
-        ? getConscienceStatus(consciencePassed, selectedAction)
-        : (consciencePassed ? 'PASSED' : 'FAILED');
+      const status = conscienceStatus(data, selectedAction);
 
-      const isExempt = conscienceStatus === 'EXEMPT';
-      const isPassed = conscienceStatus === 'PASSED';
+      const isExempt = status === 'EXEMPT';
+      const isPassed = status === 'PASSED';
 
       const entropyLevel = epistemicData.entropy_level ?? null;
       const coherenceLevel = epistemicData.coherence_level ?? null;
@@ -762,7 +754,7 @@ export default function InteractPage() {
       const transparencyOk = reasoningTransparency === 1;
 
       const otherFields = Object.keys(data).filter(
-        key => !['conscience_passed', 'epistemic_data', 'conscience_override_reason', 'selected_action'].includes(key)
+        key => !['conscience_passed', 'epistemic_data', 'conscience_override_reason', 'selected_action', 'shard_outcomes', 'voice_check', 'governance_record_check', 'governance_rule_checks', 'fidelity_check'].includes(key)
       );
 
       return (
@@ -777,7 +769,7 @@ export default function InteractPage() {
                 isExempt ? 'text-gray-700' :
                 isPassed ? 'text-green-900' : 'text-red-900'
               }`}>
-                {conscienceStatus}
+                {status}
               </div>
               {overrideReason && (
                 <div className="text-sm text-gray-700 mt-1">Override: {overrideReason}</div>
@@ -785,8 +777,11 @@ export default function InteractPage() {
             </div>
           </div>
 
-          {/* Epistemic Data */}
-          <div>
+          {/* Agent 3.x: the voice, governance and fidelity checks */}
+          <ConscienceChecksPanel data={data} />
+
+          {/* Epistemic scores: agent 2.x only */}
+          <div hidden={!hasLegacyEpistemicScores(data)}>
             <div className="text-blue-600 font-semibold mb-2">Epistemic Values:</div>
             <div className="grid grid-cols-2 gap-2">
               {/* Entropy */}
@@ -1244,13 +1239,13 @@ export default function InteractPage() {
                                                   <>
                                                     <span className="text-gray-400">→</span>
                                                     <span className={`px-1.5 py-0.5 rounded font-bold ${
-                                                      getConscienceStatus(conscienceStage.data.conscience_passed, aspdmaStage.data.selected_action) === 'EXEMPT'
+                                                      conscienceStatus(conscienceStage.data, aspdmaStage.data.selected_action) === 'EXEMPT'
                                                         ? 'bg-gray-100 text-gray-700'
                                                         : conscienceStage.data.conscience_passed
                                                           ? 'bg-green-100 text-green-800'
                                                           : 'bg-red-100 text-red-800'
                                                     }`}>
-                                                      {getConscienceStatus(conscienceStage.data.conscience_passed, aspdmaStage.data.selected_action)}
+                                                      {conscienceStatus(conscienceStage.data, aspdmaStage.data.selected_action)}
                                                     </span>
                                                   </>
                                                 )}
@@ -1289,12 +1284,12 @@ export default function InteractPage() {
                                             <summary className="cursor-pointer p-2 bg-white hover:bg-gray-50">
                                               <span className="text-sm font-medium">{truncated}</span>
                                               <span className="text-xs text-gray-500 ml-2">
-                                                ({thought.stages.size}/6 stages)
+                                                ({visibleStages(thought.stages).filter(s => thought.stages.has(s)).length}/{visibleStages(thought.stages).length} stages)
                                               </span>
                                             </summary>
                                             <div className="p-2 bg-gray-100 space-y-1">
                                               {/* H3ERE Stages */}
-                                              {stageNames.map(stageName => {
+                                              {visibleStages(thought.stages).map((stageName, stageIndex) => {
                                               const stage = thought.stages.get(stageName);
                                               if (!stage) {
                                                 return (
@@ -1302,7 +1297,7 @@ export default function InteractPage() {
                                                     key={stageName}
                                                     className="flex items-center p-2 rounded text-xs bg-gray-200"
                                                   >
-                                                    <span className="mr-2 font-bold text-gray-600">{getStageNumber(stageName)}</span>
+                                                    <span className="mr-2 font-bold text-gray-600">{stageIndex + 1}</span>
                                                     <span className="text-gray-500">
                                                       {stageName.replace(/_/g, ' ').toUpperCase()}
                                                     </span>
@@ -1323,7 +1318,7 @@ export default function InteractPage() {
                                               return (
                                                 <details key={stageName} className="bg-green-50 border border-green-200 rounded">
                                                   <summary className="flex items-center p-2 cursor-pointer hover:bg-green-100 rounded text-xs">
-                                                    <span className="mr-2 font-bold text-green-700">{getStageNumber(stageName)}</span>
+                                                    <span className="mr-2 font-bold text-green-700">{stageIndex + 1}</span>
                                                     <span className="font-medium flex-1">
                                                       {stageName.replace(/_/g, ' ').toUpperCase()}
                                                     </span>
@@ -1333,56 +1328,28 @@ export default function InteractPage() {
                                                     {/* Show DMA icons for dma_results stage */}
                                                     {stageName === 'dma_results' && (
                                                       <span className="flex gap-1 mr-2">
-                                                        <span
-                                                          title="Common Sense DMA"
-                                                          className="cursor-pointer hover:bg-green-200 transition-colors px-1.5 py-0.5 rounded text-xs font-bold"
-                                                          onClick={(e) => {
-                                                            const details = e.currentTarget.closest('details');
-                                                            if (details?.open) {
-                                                              // Already open, just switch DMA (prevent toggle)
-                                                              e.stopPropagation();
-                                                            }
-                                                            // Let it expand naturally if closed
-                                                            setSelectedDMAs(prev => ({ ...prev, [`thought-${thought.thoughtId}-dma`]: 'csdma' }));
-                                                          }}
-                                                        >CS</span>
-                                                        <span
-                                                          title="Domain Specific DMA"
-                                                          className="cursor-pointer hover:bg-green-200 transition-colors px-1.5 py-0.5 rounded text-xs font-bold"
-                                                          onClick={(e) => {
-                                                            const details = e.currentTarget.closest('details');
-                                                            if (details?.open) {
-                                                              // Already open, just switch DMA (prevent toggle)
-                                                              e.stopPropagation();
-                                                            }
-                                                            // Let it expand naturally if closed
-                                                            setSelectedDMAs(prev => ({ ...prev, [`thought-${thought.thoughtId}-dma`]: 'dsdma' }));
-                                                          }}
-                                                        >DS</span>
-                                                        <span
-                                                          title="Ethical DMA"
-                                                          className="cursor-pointer hover:bg-green-200 transition-colors px-1.5 py-0.5 rounded text-xs font-bold"
-                                                          onClick={(e) => {
-                                                            const details = e.currentTarget.closest('details');
-                                                            if (details?.open) {
-                                                              // Already open, just switch DMA (prevent toggle)
-                                                              e.stopPropagation();
-                                                            }
-                                                            // Let it expand naturally if closed
-                                                            setSelectedDMAs(prev => ({ ...prev, [`thought-${thought.thoughtId}-dma`]: 'pdma' }));
-                                                          }}
-                                                        >E</span>
+                                                        {availableDmas(stage.data).map(dma => (
+                                                          <span
+                                                            key={dma.key}
+                                                            title={`${dma.label} DMA`}
+                                                            className="cursor-pointer hover:bg-green-200 transition-colors px-1.5 py-0.5 rounded text-xs font-bold"
+                                                            onClick={(e) => {
+                                                              // Already open: just switch, without toggling. Closed: let it expand.
+                                                              if (e.currentTarget.closest('details')?.open) e.stopPropagation();
+                                                              setSelectedDMAs(prev => ({ ...prev, [`thought-${thought.thoughtId}-dma`]: dma.key }));
+                                                            }}
+                                                          >{dma.icon}</span>
+                                                        ))}
                                                       </span>
                                                     )}
                                                     {/* Show IDMA indicator */}
-                                                    {stageName === 'idma_result' && (
-                                                      <span className={`mr-2 px-1.5 py-0.5 rounded text-xs font-bold ${
-                                                        stage.data?.is_fragile
-                                                          ? 'bg-orange-100 text-orange-800'
-                                                          : 'bg-purple-100 text-purple-800'
-                                                      }`} title={`Confidence: ${stage.data?.epistemic_humility ? (stage.data.epistemic_humility * 100).toFixed(0) + '%' : 'N/A'}`}>
-                                                        {stage.data?.is_fragile ? 'FRAGILE' : `${stage.data?.epistemic_humility ? (stage.data.epistemic_humility * 100).toFixed(0) + '%' : 'IDMA'}`}
-                                                        {stage.data?.is_fragile && <span className="ml-1" title="Fragility Warning">⚠️</span>}
+                                                    {stageName === 'idma_result' && (() => {
+                                                      const chip = idmaChip(stage.data);
+                                                      return <span className={`mr-2 px-1.5 py-0.5 rounded text-xs font-bold ${TONE_CHIP[chip.tone]}`} title={chip.title}>{chip.label}</span>;
+                                                    })()}
+                                                    {stageName === 'verb_second_pass_result' && (
+                                                      <span className="mr-2 px-1.5 py-0.5 bg-blue-100 text-blue-800 rounded text-xs font-bold">
+                                                        {getActionLabel(String(stage.data?.verb || 'action'))} → {getActionLabel(String(stage.data?.final_action || ''))}
                                                       </span>
                                                     )}
                                                     {/* Show action label for ASPDMA */}
@@ -1412,13 +1379,13 @@ export default function InteractPage() {
                                                     {/* Show conscience status */}
                                                     {stageName === 'conscience_result' && (
                                                       <span className={`mr-2 px-1.5 py-0.5 rounded text-xs font-bold ${
-                                                        getConscienceStatus(stage.data.conscience_passed, stage.data.selected_action || '') === 'EXEMPT'
+                                                        conscienceStatus(stage.data, stage.data.selected_action || '') === 'EXEMPT'
                                                           ? 'bg-gray-100 text-gray-700'
                                                           : stage.data.conscience_passed
                                                             ? 'bg-green-100 text-green-800'
                                                             : 'bg-red-100 text-red-800'
                                                       }`}>
-                                                        {getConscienceStatus(stage.data.conscience_passed, stage.data.selected_action || '')}
+                                                        {conscienceStatus(stage.data, stage.data.selected_action || '')}
                                                         {stage.data.is_recursive && <span className="ml-1" title="Recursive">🔁</span>}
                                                       </span>
                                                     )}
@@ -1525,13 +1492,13 @@ export default function InteractPage() {
                                             <>
                                               <span className="text-gray-400">→</span>
                                               <span className={`px-1.5 py-0.5 rounded font-bold ${
-                                                getConscienceStatus(conscienceStage.data.conscience_passed, aspdmaStage.data.selected_action) === 'EXEMPT'
+                                                conscienceStatus(conscienceStage.data, aspdmaStage.data.selected_action) === 'EXEMPT'
                                                   ? 'bg-gray-100 text-gray-700'
                                                   : conscienceStage.data.conscience_passed
                                                     ? 'bg-green-100 text-green-800'
                                                     : 'bg-red-100 text-red-800'
                                               }`}>
-                                                {getConscienceStatus(conscienceStage.data.conscience_passed, aspdmaStage.data.selected_action)}
+                                                {conscienceStatus(conscienceStage.data, aspdmaStage.data.selected_action)}
                                               </span>
                                             </>
                                           )}
@@ -1570,12 +1537,12 @@ export default function InteractPage() {
                                       <summary className="cursor-pointer p-2 bg-white hover:bg-gray-50">
                                         <span className="text-sm font-medium">{truncated}</span>
                                         <span className="text-xs text-gray-500 ml-2">
-                                          ({thought.stages.size}/6 stages)
+                                          ({visibleStages(thought.stages).filter(s => thought.stages.has(s)).length}/{visibleStages(thought.stages).length} stages)
                                         </span>
                                       </summary>
                                       <div className="p-2 bg-gray-100 space-y-1">
                                         {/* H3ERE Stages */}
-                                        {stageNames.map(stageName => {
+                                        {visibleStages(thought.stages).map((stageName, stageIndex) => {
                                         const stage = thought.stages.get(stageName);
                                         if (!stage) {
                                           return (
@@ -1583,7 +1550,7 @@ export default function InteractPage() {
                                               key={stageName}
                                               className="flex items-center p-2 rounded text-xs bg-gray-200"
                                             >
-                                              <span className="mr-2 font-bold text-gray-600">{getStageNumber(stageName)}</span>
+                                              <span className="mr-2 font-bold text-gray-600">{stageIndex + 1}</span>
                                               <span className="text-gray-500">
                                                 {stageName.replace(/_/g, ' ').toUpperCase()}
                                               </span>
@@ -1605,7 +1572,7 @@ export default function InteractPage() {
                                         return (
                                           <details key={stageName} className="bg-green-50 border border-green-200 rounded">
                                             <summary className="flex items-center p-2 cursor-pointer hover:bg-green-100 rounded text-xs">
-                                              <span className="mr-2 font-bold text-green-700">{getStageNumber(stageName)}</span>
+                                              <span className="mr-2 font-bold text-green-700">{stageIndex + 1}</span>
                                               <span className="font-medium flex-1">
                                                 {stageName.replace(/_/g, ' ').toUpperCase()}
                                               </span>
@@ -1615,56 +1582,28 @@ export default function InteractPage() {
                                               {/* Show DMA icons for dma_results stage */}
                                               {stageName === 'dma_results' && (
                                                 <span className="flex gap-1 mr-2">
-                                                  <span
-                                                    title="Common Sense DMA"
-                                                    className="cursor-pointer hover:bg-green-200 transition-colors px-1.5 py-0.5 rounded text-xs font-bold"
-                                                    onClick={(e) => {
-                                                      const details = e.currentTarget.closest('details');
-                                                      if (details?.open) {
-                                                        // Already open, just switch DMA (prevent toggle)
-                                                        e.stopPropagation();
-                                                      }
-                                                      // Let it expand naturally if closed
-                                                      setSelectedDMAs(prev => ({ ...prev, [`thought-${thought.thoughtId}-dma`]: 'csdma' }));
-                                                    }}
-                                                  >CS</span>
-                                                  <span
-                                                    title="Domain Specific DMA"
-                                                    className="cursor-pointer hover:bg-green-200 transition-colors px-1.5 py-0.5 rounded text-xs font-bold"
-                                                    onClick={(e) => {
-                                                      const details = e.currentTarget.closest('details');
-                                                      if (details?.open) {
-                                                        // Already open, just switch DMA (prevent toggle)
-                                                        e.stopPropagation();
-                                                      }
-                                                      // Let it expand naturally if closed
-                                                      setSelectedDMAs(prev => ({ ...prev, [`thought-${thought.thoughtId}-dma`]: 'dsdma' }));
-                                                    }}
-                                                  >DS</span>
-                                                  <span
-                                                    title="Ethical DMA"
-                                                    className="cursor-pointer hover:bg-green-200 transition-colors px-1.5 py-0.5 rounded text-xs font-bold"
-                                                    onClick={(e) => {
-                                                      const details = e.currentTarget.closest('details');
-                                                      if (details?.open) {
-                                                        // Already open, just switch DMA (prevent toggle)
-                                                        e.stopPropagation();
-                                                      }
-                                                      // Let it expand naturally if closed
-                                                      setSelectedDMAs(prev => ({ ...prev, [`thought-${thought.thoughtId}-dma`]: 'pdma' }));
-                                                    }}
-                                                  >E</span>
+                                                  {availableDmas(stage.data).map(dma => (
+                                                    <span
+                                                      key={dma.key}
+                                                      title={`${dma.label} DMA`}
+                                                      className="cursor-pointer hover:bg-green-200 transition-colors px-1.5 py-0.5 rounded text-xs font-bold"
+                                                      onClick={(e) => {
+                                                        // Already open: just switch, without toggling. Closed: let it expand.
+                                                        if (e.currentTarget.closest('details')?.open) e.stopPropagation();
+                                                        setSelectedDMAs(prev => ({ ...prev, [`thought-${thought.thoughtId}-dma`]: dma.key }));
+                                                      }}
+                                                    >{dma.icon}</span>
+                                                  ))}
                                                 </span>
                                               )}
                                               {/* Show IDMA indicator */}
-                                              {stageName === 'idma_result' && (
-                                                <span className={`mr-2 px-1.5 py-0.5 rounded text-xs font-bold ${
-                                                  stage.data?.is_fragile
-                                                    ? 'bg-orange-100 text-orange-800'
-                                                    : 'bg-purple-100 text-purple-800'
-                                                }`} title={`Confidence: ${stage.data?.epistemic_humility ? (stage.data.epistemic_humility * 100).toFixed(0) + '%' : 'N/A'}`}>
-                                                  {stage.data?.is_fragile ? 'FRAGILE' : `${stage.data?.epistemic_humility ? (stage.data.epistemic_humility * 100).toFixed(0) + '%' : 'IDMA'}`}
-                                                  {stage.data?.is_fragile && <span className="ml-1" title="Fragility Warning">⚠️</span>}
+                                              {stageName === 'idma_result' && (() => {
+                                                const chip = idmaChip(stage.data);
+                                                return <span className={`mr-2 px-1.5 py-0.5 rounded text-xs font-bold ${TONE_CHIP[chip.tone]}`} title={chip.title}>{chip.label}</span>;
+                                              })()}
+                                              {stageName === 'verb_second_pass_result' && (
+                                                <span className="mr-2 px-1.5 py-0.5 bg-blue-100 text-blue-800 rounded text-xs font-bold">
+                                                  {getActionLabel(String(stage.data?.verb || 'action'))} → {getActionLabel(String(stage.data?.final_action || ''))}
                                                 </span>
                                               )}
                                               {/* Show action label for ASPDMA */}
@@ -1694,13 +1633,13 @@ export default function InteractPage() {
                                               {/* Show conscience status */}
                                               {stageName === 'conscience_result' && (
                                                 <span className={`mr-2 px-1.5 py-0.5 rounded text-xs font-bold ${
-                                                  getConscienceStatus(stage.data.conscience_passed, stage.data.selected_action || '') === 'EXEMPT'
+                                                  conscienceStatus(stage.data, stage.data.selected_action || '') === 'EXEMPT'
                                                     ? 'bg-gray-100 text-gray-700'
                                                     : stage.data.conscience_passed
                                                       ? 'bg-green-100 text-green-800'
                                                       : 'bg-red-100 text-red-800'
                                                 }`}>
-                                                  {getConscienceStatus(stage.data.conscience_passed, stage.data.selected_action || '')}
+                                                  {conscienceStatus(stage.data, stage.data.selected_action || '')}
                                                   {stage.data.is_recursive && <span className="ml-1" title="Recursive">🔁</span>}
                                                 </span>
                                               )}
@@ -1758,7 +1697,7 @@ export default function InteractPage() {
               <div className="px-4 py-5 sm:p-6">
                 <h3 className="text-lg font-medium text-gray-900 mb-2">Detailed view of the CIRIS reasoning and machine conscience pipeline</h3>
                 <p className="text-sm text-gray-600 mb-4">
-                  This diagram shows the complete CIRIS Agent pipeline that processes each thought through context gathering and then multiple stages of analysis, including what COULD and SHOULD be done from 3 different perspectives simultaneously, principled action selection from 10 verbs, and conscience evaluation of whether this action aligns with CIRIS principles and the agents own identity and past actions.
+                  This diagram shows the complete CIRIS Agent pipeline that processes each thought through context gathering and then multiple stages of analysis, principled action selection from 10 verbs, and conscience evaluation of the chosen action. The stages and checks listed for each thought follow the version the agent runs.
                 </p>
                 <div className="w-full bg-gray-50 rounded-lg p-4">
                   {svgContent ? (
